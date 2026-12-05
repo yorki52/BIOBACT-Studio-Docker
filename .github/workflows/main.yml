@@ -1,0 +1,68 @@
+name: BIOBACT Docker 1.7 clean test
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish test image to GHCR after passing all tests'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: biobact-docker-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate repository files
+        run: |
+          for f in Dockerfile environment.yml amrfinder-wrapper smoke_test.py build_info.py; do
+            test -f "docker/$f" || { echo "Missing docker/$f"; exit 1; }
+          done
+          python3 -m py_compile docker/smoke_test.py docker/build_info.py
+          mkdir -p build-info
+      - name: Build Linux x64 image
+        shell: bash
+        run: |
+          set -o pipefail
+          docker build --platform linux/amd64 --progress plain --build-arg REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t biobact-test:local docker 2>&1 | tee build-info/docker-build.log
+      - name: Run functional tools test without network
+        shell: bash
+        run: |
+          set -o pipefail
+          docker run --rm --network none --cpus 2 --memory 6g biobact-test:local python /opt/biobact/smoke_test.py --smoke 2>&1 | tee build-info/smoke-test.log
+      - name: Save exact package versions and database information
+        run: |
+          docker run --rm --network none biobact-test:local tar -C /opt/biobact/build-info -cf - . > build-info/metadata.tar
+          tar -xf build-info/metadata.tar -C build-info
+          rm build-info/metadata.tar
+          docker image inspect biobact-test:local --format '{{.Size}}' > build-info/image-size-bytes.txt
+          cat build-info/amrfinder-db.txt build-info/image-size-bytes.txt
+      - name: Login to GHCR
+        if: inputs.publish && github.ref_name == github.event.repository.default_branch
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish only after successful tests
+        if: inputs.publish && github.ref_name == github.event.repository.default_branch
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag biobact-test:local "$IMAGE:1.7-test"
+          docker tag biobact-test:local "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:1.7-test"
+          docker image inspect "$IMAGE:1.7-test" --format '{{json .RepoDigests}}' | tee build-info/image-digests.json
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: biobact-build-info
+          path: build-info/
+          if-no-files-found: warn
